@@ -1,13 +1,9 @@
 use std::{
-    cell::UnsafeCell,
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{self, AtomicU32},
-    },
-    task::{Context, Poll, RawWaker, Waker},
+    sync::{Arc, Mutex},
+    task::{Context, RawWaker, Waker},
 };
 
 use crate::executor::ExecutorHandle;
@@ -29,7 +25,7 @@ mod waker {
     }
 
     fn to_task(task_ptr: TaskPtr) -> Arc<Task> {
-        unsafe { Arc::from_raw(task_ptr as _) }
+        unsafe { Arc::from_raw(task_ptr.cast()) }
     }
 
     fn clone(task_ptr: TaskPtr) -> RawWaker {
@@ -66,35 +62,35 @@ mod waker {
     }
 }
 
-struct TaskState(AtomicU32);
+// struct TaskState(AtomicU32);
 
-impl TaskState {
-    pub const IDLE: u32 = 0b0001;
-    pub const RUNNING: u32 = 0b0010;
-    pub const COMPLETED: u32 = 0b0100;
-    pub const ABORTED: u32 = 0b1000;
+// impl TaskState {
+//     pub const IDLE: u32 = 0b0001;
+//     pub const RUNNING: u32 = 0b0010;
+//     pub const COMPLETED: u32 = 0b0100;
+//     pub const ABORTED: u32 = 0b1000;
 
-    fn new() -> Self {
-        Self(AtomicU32::new(Self::IDLE))
-    }
+//     fn new() -> Self {
+//         Self(AtomicU32::new(Self::IDLE))
+//     }
 
-    fn compare_and_swap(&self, cur: u32, new: u32) -> Result<u32, u32> {
-        self.0.compare_exchange(
-            cur,
-            new,
-            atomic::Ordering::AcqRel,
-            atomic::Ordering::Acquire,
-        )
-    }
+//     fn compare_and_swap(&self, cur: u32, new: u32) -> Result<u32, u32> {
+//         self.0.compare_exchange(
+//             cur,
+//             new,
+//             atomic::Ordering::AcqRel,
+//             atomic::Ordering::Acquire,
+//         )
+//     }
 
-    fn is_completed(&self) -> bool {
-        self.0.load(atomic::Ordering::Acquire) == Self::COMPLETED
-    }
+//     fn is_completed(&self) -> bool {
+//         self.0.load(atomic::Ordering::Acquire) == Self::COMPLETED
+//     }
 
-    fn is_aborted(&self) -> bool {
-        self.0.load(atomic::Ordering::Acquire) == Self::ABORTED
-    }
-}
+//     fn is_aborted(&self) -> bool {
+//         self.0.load(atomic::Ordering::Acquire) == Self::ABORTED
+//     }
+// }
 
 /// Root future does not return any value.
 type RootFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -102,8 +98,8 @@ type RootFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 /// A task will be dropped if no waker exists for it.
 pub struct Task {
     // Type is erased by dynamic dispatch.
-    state: TaskState,
-    future: UnsafeCell<RootFuture>,
+    // state: TaskState,
+    future: Mutex<RootFuture>,
     executor: ExecutorHandle,
 }
 
@@ -115,77 +111,34 @@ impl Task {
         let future: RootFuture = Box::pin(future);
 
         Self {
-            state: TaskState::new(),
-            future: UnsafeCell::new(future),
+            future: Mutex::new(future),
             executor,
         }
     }
 
-    pub fn generate_waker(this: Arc<Self>) -> Waker {
-        let task_ptr = Arc::into_raw(this) as *const ();
+    pub fn waker(this: Arc<Self>) -> Waker {
+        let task_ptr: *const () = Arc::into_raw(this).cast();
 
         let raw_waker = RawWaker::new(task_ptr, waker::vtable());
 
         unsafe { Waker::from_raw(raw_waker) }
     }
 
+    // SAFETY: This function must only be called when the task is not
+    // being polled by another thread.
     pub fn poll(this: Arc<Self>) {
-        // Acquire a CAS lock to run the future.
-        match this
-            .state
-            .compare_and_swap(TaskState::IDLE, TaskState::RUNNING)
-        {
-            Ok(_) => {}
-            Err(_) => {
-                return;
-            }
-        }
-
-        // Now we have exclusive right to run the future.
-
-        let waker = Self::generate_waker(Arc::clone(&this));
+        let waker = Self::waker(Arc::clone(&this));
 
         let mut context = Context::from_waker(&waker);
 
-        let future = unsafe { &mut *this.future.get() };
+        let mut future = this.future.try_lock().expect("Unexpected poisoned lock");
 
-        let catch_result = catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(&mut context)));
+        let unwind_result = catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(&mut context)));
 
-        match catch_result {
-            Ok(poll_result) => match poll_result {
-                Poll::Pending => {
-                    match this
-                        .state
-                        .compare_and_swap(TaskState::RUNNING, TaskState::IDLE)
-                    {
-                        Ok(_) => {}
-                        Err(_) => unreachable!(),
-                    }
-                }
-                Poll::Ready(()) => {
-                    match this
-                        .state
-                        .compare_and_swap(TaskState::RUNNING, TaskState::COMPLETED)
-                    {
-                        Ok(_) => {}
-                        Err(_) => unreachable!(),
-                    }
-                }
-            },
-            Err(_) => {
-                // TODO: Handle panic properly.
-                match this
-                    .state
-                    .compare_and_swap(TaskState::RUNNING, TaskState::ABORTED)
-                {
-                    Ok(_) => {}
-                    Err(_) => unreachable!(),
-                }
-            }
+        // TODO: Handle panic in future properly.
+        match unwind_result {
+            Ok(_) => {}
+            Err(_) => {}
         }
     }
 }
-
-// FIXME: Should we really do this to make Arc<Task> Send?
-unsafe impl Sync for Task {}
-unsafe impl Send for Task {}

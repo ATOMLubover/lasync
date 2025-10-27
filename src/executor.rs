@@ -1,13 +1,16 @@
 use std::{
     cell::OnceCell,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{self, AtomicU32},
     },
     thread::JoinHandle,
 };
 
-use crossbeam::deque::{Steal, Stealer, Worker};
+use crossbeam::{
+    channel::Sender,
+    deque::{Steal, Stealer, Worker},
+};
 
 use crate::{runtime::RuntimeHandle, task::Task};
 
@@ -41,7 +44,7 @@ impl ExecutorState {
 
 #[derive(Clone)]
 pub struct ExecutorHandle {
-    local_runnable: Arc<Worker<Arc<Task>>>,
+    local_queue: Arc<Mutex<Worker<Arc<Task>>>>,
     local_stealer: Arc<Stealer<Arc<Task>>>,
     thread_handle: Arc<JoinHandle<()>>,
     executor_state: Arc<ExecutorState>,
@@ -49,7 +52,7 @@ pub struct ExecutorHandle {
 
 impl ExecutorHandle {
     pub fn undertake(&self, task: Arc<Task>) {
-        self.local_runnable.push(task);
+        self.local_queue.lock().unwrap().push(task);
     }
 
     pub fn steal(&self) -> Steal<Arc<Task>> {
@@ -63,10 +66,6 @@ impl ExecutorHandle {
     pub fn shutdown(&self) {
         self.executor_state.make_shutdown();
     }
-}
-
-enum ExecutorMessage {
-    Undertake(Arc<Task>),
 }
 
 thread_local! {
@@ -92,13 +91,13 @@ impl Executor {
         let executor_state = Arc::new(ExecutorState::new());
         let executor_state_cloned = Arc::clone(&executor_state);
 
-        let local_runnable = Worker::new_fifo();
-        let local_stealer = Arc::new(local_runnable.stealer());
-        let local_stealer_cloned = Arc::clone(&local_stealer);
+        let local_queue = Worker::new_fifo();
+        let local_stealer = Arc::new(local_queue.stealer());
+        let local_stealer_cloned = Arc::new(local_queue.stealer());
 
         let mut executor = Executor {
-            executor_id: executor_id,
-            executor_state: executor_state,
+            executor_id,
+            executor_state,
             local_stealer,
             runtime,
         };
@@ -109,7 +108,7 @@ impl Executor {
 
         ExecutorHandle {
             local_stealer: local_stealer_cloned,
-            local_runnable: Arc::new(local_runnable),
+            local_queue: Arc::new(Mutex::new(local_queue)),
             thread_handle: Arc::new(thread_handle),
             executor_state: executor_state_cloned,
         }
