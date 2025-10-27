@@ -2,7 +2,10 @@ use std::{
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{self, AtomicU32},
+    },
     task::{Context, RawWaker, Waker},
 };
 
@@ -50,9 +53,7 @@ mod waker {
     fn wake_by_ref(task_ptr: TaskPtr) {
         let task = to_task(task_ptr);
 
-        let executor = task.executor.clone();
-
-        executor.undertake(task.clone());
+        task.executor.undertake(task.clone());
 
         std::mem::forget(task);
     }
@@ -62,35 +63,43 @@ mod waker {
     }
 }
 
-// struct TaskState(AtomicU32);
+struct TaskState(AtomicU32);
 
-// impl TaskState {
-//     pub const IDLE: u32 = 0b0001;
-//     pub const RUNNING: u32 = 0b0010;
-//     pub const COMPLETED: u32 = 0b0100;
-//     pub const ABORTED: u32 = 0b1000;
+impl TaskState {
+    pub const IDLE: u32 = 0b0001;
+    pub const RUNNING: u32 = 0b0010;
+    pub const COMPLETED: u32 = 0b0100;
+    pub const ABORTED: u32 = 0b1000;
 
-//     fn new() -> Self {
-//         Self(AtomicU32::new(Self::IDLE))
-//     }
+    fn new() -> Self {
+        Self(AtomicU32::new(Self::IDLE))
+    }
 
-//     fn compare_and_swap(&self, cur: u32, new: u32) -> Result<u32, u32> {
-//         self.0.compare_exchange(
-//             cur,
-//             new,
-//             atomic::Ordering::AcqRel,
-//             atomic::Ordering::Acquire,
-//         )
-//     }
+    fn compare_and_swap(&self, cur: u32, new: u32) -> Result<u32, u32> {
+        self.0.compare_exchange(
+            cur,
+            new,
+            atomic::Ordering::AcqRel,
+            atomic::Ordering::Acquire,
+        )
+    }
 
-//     fn is_completed(&self) -> bool {
-//         self.0.load(atomic::Ordering::Acquire) == Self::COMPLETED
-//     }
+    fn make_completed(&self) {
+        self.0.store(Self::COMPLETED, atomic::Ordering::Release);
+    }
 
-//     fn is_aborted(&self) -> bool {
-//         self.0.load(atomic::Ordering::Acquire) == Self::ABORTED
-//     }
-// }
+    fn is_completed(&self) -> bool {
+        self.0.load(atomic::Ordering::Acquire) == Self::COMPLETED
+    }
+
+    fn make_aborted(&self) {
+        self.0.store(Self::ABORTED, atomic::Ordering::Release);
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.0.load(atomic::Ordering::Acquire) == Self::ABORTED
+    }
+}
 
 /// Root future does not return any value.
 type RootFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -98,7 +107,7 @@ type RootFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 /// A task will be dropped if no waker exists for it.
 pub struct Task {
     // Type is erased by dynamic dispatch.
-    // state: TaskState,
+    state: TaskState,
     future: Mutex<RootFuture>,
     executor: ExecutorHandle,
 }
@@ -111,6 +120,7 @@ impl Task {
         let future: RootFuture = Box::pin(future);
 
         Self {
+            state: TaskState::new(),
             future: Mutex::new(future),
             executor,
         }
@@ -122,6 +132,10 @@ impl Task {
         let raw_waker = RawWaker::new(task_ptr, waker::vtable());
 
         unsafe { Waker::from_raw(raw_waker) }
+    }
+
+    pub fn is_runnable(&self) -> bool {
+        !self.state.is_aborted() && !self.state.is_completed()
     }
 
     // SAFETY: This function must only be called when the task is not
