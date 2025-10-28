@@ -176,6 +176,10 @@ pub struct TimeHandle {
 }
 
 impl TimeHandle {
+    pub fn new() -> Self {
+        TimeDriver::construct()
+    }
+
     pub fn register(&self, deadline: Instant, waker: std::task::Waker) {
         self.time_sender
             .send(TimeMessage::Register(deadline, waker))

@@ -65,8 +65,10 @@ pub struct ExecutorHandleInner {
 
 impl ExecutorHandleInner {
     pub fn undertake(&self, task: Arc<Task>) {
-        // `local_queue` should not be subject to intense contention.
-        self.local_queue.lock().unwrap().push(task);
+        if task.is_runnable() {
+            // `local_queue` should not be subject to intense contention.
+            self.local_queue.lock().unwrap().push(task);
+        }
     }
 
     pub fn steal(&self) -> Steal<Arc<Task>> {
@@ -87,9 +89,8 @@ impl ExecutorHandleInner {
 }
 
 thread_local! {
-    pub static CURRENT_EXECUTOR: LazyCell<ExecutorHandleInner> = LazyCell::new(|| {
-        let runtime = runtime::current();
-        Executor::construct(runtime)
+    pub static CURRENT_EXECUTOR: LazyCell<ExecutorHandle> = LazyCell::new(|| {
+        Executor::construct(runtime::current())
     });
 }
 
@@ -106,7 +107,7 @@ impl Executor {
     const EXECUTOR_MESSAGE_CAPACITY: usize = 256;
 
     /// Constructs a new executor and spawns its dispatched thread.
-    fn construct(runtime: RuntimeHandle) -> ExecutorHandleInner {
+    fn construct(runtime: RuntimeHandle) -> ExecutorHandle {
         let executor_id = EXECUTOR_ID_COUNTER.fetch_add(1, atomic::Ordering::SeqCst);
 
         let executor_state = Arc::new(ExecutorState::new());
@@ -115,6 +116,8 @@ impl Executor {
         let local_queue = Worker::new_fifo();
         let local_stealer = Arc::new(local_queue.stealer());
         let local_stealer_cloned = Arc::clone(&local_stealer);
+
+        let runtime_cloned = runtime.clone();
 
         let mut executor = Executor {
             executor_id,
@@ -127,12 +130,19 @@ impl Executor {
             executor.run();
         });
 
-        ExecutorHandleInner {
-            local_stealer: local_stealer_cloned,
-            local_queue: Mutex::new(local_queue),
-            executor_state: executor_state_cloned,
-            thread_handle: Mutex::new(thread_handle),
-        }
+        let handle = ExecutorHandle {
+            inner: Arc::new(ExecutorHandleInner {
+                local_stealer: local_stealer_cloned,
+                local_queue: Mutex::new(local_queue),
+                executor_state: executor_state_cloned,
+                thread_handle: Mutex::new(thread_handle),
+            }),
+        };
+
+        // Register the executor on global runtime.
+        runtime_cloned.register_executor(handle.clone());
+
+        handle
     }
 
     fn run(&mut self) {
@@ -143,7 +153,9 @@ impl Executor {
                 Steal::Empty => Self::try_park(),
             };
 
-            Task::poll(task);
+            if task.is_runnable() {
+                Task::poll(task);
+            }
         }
     }
 

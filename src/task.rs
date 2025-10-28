@@ -1,4 +1,5 @@
 use std::{
+    any::Any,
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
@@ -104,25 +105,40 @@ impl TaskState {
 /// Root future does not return any value.
 type RootFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
+pub(self) type RawResult = Box<dyn Any + Send + 'static>;
+
 /// A task will be dropped if no waker exists for it.
 pub struct Task {
+    // FIXME: Change Executor to Runtime.
     // Type is erased by dynamic dispatch.
+    executor: ExecutorHandle,
     state: TaskState,
     future: Mutex<RootFuture>,
-    executor: ExecutorHandle,
+
+    /// Result slot is shared between task(root future) and join handle.
+    result_slot: Arc<Mutex<Option<RawResult>>>,
+    result_waker: Arc<Mutex<Option<Waker>>>,
 }
 
 impl Task {
     pub fn new<F>(future: F, executor: ExecutorHandle) -> Self
     where
-        F: Future<Output = ()> + Send + 'static,
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
     {
-        let future: RootFuture = Box::pin(future);
+        let result_slot = Arc::new(Mutex::new(None));
+        let result_waker = Arc::new(Mutex::new(None));
 
-        Self {
+        let wrapped_future = Self::wrap_future(future, result_slot.clone(), result_waker.clone());
+
+        let wrapped_futuer: RootFuture = Box::pin(wrapped_future);
+
+        Task {
             state: TaskState::new(),
-            future: Mutex::new(future),
+            future: Mutex::new(wrapped_futuer),
             executor,
+            result_slot,
+            result_waker: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -147,12 +163,98 @@ impl Task {
 
         let mut future = this.future.try_lock().expect("Unexpected poisoned lock");
 
-        let unwind_result = catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(&mut context)));
-
         // TODO: Handle panic in future properly.
-        match unwind_result {
-            Ok(_) => {}
-            Err(_) => {}
+        let _ = catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(&mut context)));
+    }
+
+    pub(self) fn result_slot(&self) -> Arc<Mutex<Option<RawResult>>> {
+        Arc::clone(&self.result_slot)
+    }
+
+    pub(self) fn register_result_waker(&self, waker: Waker) {
+        let mut result_waker = self.result_waker.lock().unwrap();
+
+        *result_waker = Some(waker);
+    }
+
+    async fn wrap_future<F>(
+        future: F,
+        result_slot: Arc<Mutex<Option<RawResult>>>,
+        result_waker: Arc<Mutex<Option<Waker>>>,
+    ) where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let result = future.await;
+
+        let mut slot = result_slot.lock().unwrap();
+
+        *slot = Some(Box::new(result));
+
+        if let Some(waker) = result_waker.lock().unwrap().take() {
+            waker.wake();
         }
     }
 }
+
+pub mod handle {
+    use std::{
+        marker::PhantomData,
+        pin::Pin,
+        sync::Arc,
+        task::{Context, Poll},
+    };
+
+    use crate::task::Task;
+
+    pub struct JoinHandle<T>
+    where
+        T: Send + 'static,
+    {
+        task: Arc<Task>,
+        /// Type has been erased on task, so we just use PhantomData
+        /// to save it.
+        _p: PhantomData<T>,
+    }
+
+    impl<T> JoinHandle<T>
+    where
+        T: Send + 'static,
+    {
+        pub fn new(task: Arc<Task>) -> Self {
+            Self {
+                task,
+                _p: PhantomData,
+            }
+        }
+    }
+
+    impl<T> Future for JoinHandle<T>
+    where
+        T: Send + 'static,
+    {
+        type Output = T;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let result_slot = self.task.result_slot();
+
+            let mut result_slot = result_slot.lock().unwrap();
+
+            match result_slot.take() {
+                Some(raw_result) => {
+                    let result = *raw_result
+                        .downcast::<T>()
+                        .expect("Task result type mismatch");
+
+                    Poll::Ready(result)
+                }
+                None => {
+                    self.task.register_result_waker(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+pub use handle::JoinHandle;
