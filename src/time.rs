@@ -124,7 +124,11 @@ impl TokenGenerator {
     }
 
     fn next(&mut self) -> clock::Token {
-        clock::Token::new(self.0.add(1) - 1)
+        let curr = self.0;
+
+        self.0 += 1;
+
+        clock::Token::new(curr)
     }
 }
 
@@ -222,6 +226,7 @@ struct TimeDriver {
 impl TimeDriver {
     const MAX_EVENTS: usize = 1024;
     const MAX_TIME_EVENTS: usize = 1024;
+    const MAX_TIMEOUT: Duration = Duration::from_millis(100);
 
     fn construct() -> TimeHandle {
         let poller = mio::Poll::new().unwrap();
@@ -268,30 +273,7 @@ impl TimeDriver {
 
             self.poller.poll(&mut self.events, timeout)?;
 
-            for event in &self.events {
-                let token = event.token();
-
-                // The only registered waker is the driver's waker.
-                debug_assert!(token == mio::Token(0));
-
-                let now = Instant::now();
-
-                // Wake and remove all expired time events.
-                while let Some(peeked_event) = self.clock.peek() {
-                    match peeked_event.deadline().checked_duration_since(now) {
-                        Some(_) => break,
-                        None => {
-                            let event = self.clock.pop().unwrap();
-
-                            if let Some(waker) =
-                                self.notifiers.remove(&event.token()).map(|entry| entry.1)
-                            {
-                                waker.wake();
-                            }
-                        }
-                    }
-                }
-            }
+            self.try_pop_pasted();
 
             self.check_recv_events();
         }
@@ -299,7 +281,7 @@ impl TimeDriver {
         Ok(())
     }
 
-    fn try_get_timeout(&mut self) -> Option<Duration> {
+    fn try_get_timeout(&self) -> Option<Duration> {
         let next_deadline = self.clock.peek().map(|event| event.deadline());
 
         next_deadline.map(|deadline| {
@@ -311,6 +293,38 @@ impl TimeDriver {
                 None => std::time::Duration::from_millis(0),
             }
         })
+    }
+
+    fn try_pop_pasted(&mut self) {
+        // Wake and remove all expired time events.
+        while let Some(peeked_event) = self.clock.peek() {
+            let now = Instant::now();
+
+            match peeked_event.deadline().checked_duration_since(now) {
+                Some(_) => {
+                    // Peeked time is not expired yet.
+                    break;
+                }
+                None => {
+                    let event = self.clock.pop().unwrap();
+
+                    println!(
+                        "TimeDriver timer expired for token {:?}.",
+                        event.token().value()
+                    );
+
+                    if let Some(waker) = self.notifiers.remove(&event.token()).map(|entry| entry.1)
+                    {
+                        println!(
+                            "TimeDriver waking timer with token {:?}.",
+                            event.token().value()
+                        );
+
+                        waker.wake();
+                    }
+                }
+            }
+        }
     }
 
     fn register_timer(&mut self, time_event: TimeEvent, waker: std::task::Waker) {
@@ -330,12 +344,16 @@ impl TimeDriver {
                 TimeMessage::Register(deadline, waker) => {
                     match deadline.checked_duration_since(now) {
                         Some(_) => {
+                            println!("TimeDriver received TimeMessage.");
+
                             let time_event =
                                 clock::TimeEvent::new(self.token_generator.next(), deadline);
 
                             self.register_timer(time_event, waker);
                         }
                         None => {
+                            println!("TimeDriver received TimeMessage with past deadline.");
+
                             // If the deadline has already passed, wake the waker immediately.
                             waker.wake();
                         }

@@ -138,7 +138,7 @@ impl Task {
             future: Mutex::new(wrapped_futuer),
             executor,
             result_slot,
-            result_waker: Arc::new(Mutex::new(None)),
+            result_waker: result_waker,
         }
     }
 
@@ -189,9 +189,12 @@ impl Task {
 
         let mut slot = result_slot.lock().unwrap();
 
+        println!("Task completed, storing result.");
+
         *slot = Some(Box::new(result));
 
         if let Some(waker) = result_waker.lock().unwrap().take() {
+            println!("Waking up join handle.");
             waker.wake();
         }
     }
@@ -236,6 +239,8 @@ pub mod handle {
         type Output = T;
 
         fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            println!("JoinHandle polling for task result.");
+
             let result_slot = self.task.result_slot();
 
             let mut result_slot = result_slot.lock().unwrap();
@@ -246,10 +251,15 @@ pub mod handle {
                         .downcast::<T>()
                         .expect("Task result type mismatch");
 
+                    println!("JoinHandle received result.");
+
                     Poll::Ready(result)
                 }
                 None => {
                     self.task.register_result_waker(cx.waker().clone());
+
+                    println!("JoinHandle registered waker and pending.");
+
                     Poll::Pending
                 }
             }

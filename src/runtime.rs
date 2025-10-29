@@ -1,5 +1,6 @@
 use std::{
     ops::Deref,
+    pin::pin,
     sync::{Arc, LazyLock, Mutex},
     task::{Context, RawWaker},
 };
@@ -41,6 +42,7 @@ impl RuntimeHandleInner {
     pub fn block_on<F>(future: F) -> F::Output
     where
         F: Future + Send + 'static,
+        F::Output: Send + 'static,
     {
         use std::task::Poll;
 
@@ -51,12 +53,31 @@ impl RuntimeHandleInner {
         let waker = parker.clone().into_waker();
         let mut context = Context::from_waker(&waker);
 
-        let mut future = Box::pin(future);
+        let executor = CURRENT_EXECUTOR.with(|cell| (*cell).clone());
+
+        let task = Arc::new(Task::new(future, executor.clone()));
+
+        // We do not poll the task here, but delegate it
+        // to the excutor to do so.
+        // We simply park the current thread until
+        // the task is completed.
+
+        let handle = task::JoinHandle::new(task.clone());
+
+        executor.undertake(task);
+
+        // FIXME: Avoid pin a large handle on stack.
+        let mut handle = pin!(handle);
 
         loop {
-            match future.as_mut().poll(&mut context) {
-                Poll::Ready(output) => return output,
-                Poll::Pending => parker.park(),
+            match handle.as_mut().poll(&mut context) {
+                Poll::Ready(output) => {
+                    // In case the task has finished so quickly.
+                    return output;
+                }
+                Poll::Pending => {
+                    parker.park();
+                }
             }
         }
     }
@@ -71,9 +92,11 @@ impl RuntimeHandleInner {
         // FIXME: At current stage, this is equivalent to single-threaded executor.
         // Because other executors will not be called unless we use Runtime to
         // pick one of them.
-        let curr_executor = CURRENT_EXECUTOR.with(|cell| (*cell).clone());
+        let executor = CURRENT_EXECUTOR.with(|cell| (*cell).clone());
 
-        let task = Arc::new(Task::new(future, curr_executor.clone()));
+        let task = Arc::new(Task::new(future, executor.clone()));
+
+        executor.undertake(task.clone());
 
         task::JoinHandle::new(task.clone())
     }
@@ -226,7 +249,52 @@ mod waker {
     const RAW_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
 }
 
+pub fn block_on<F>(future: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    RuntimeHandleInner::block_on(future)
+}
+
+pub fn spawn<F>(future: F) -> task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    RuntimeHandleInner::spawn(future)
+}
+
 #[cfg(test)]
 mod test {
+    use std::time::Duration;
+
+    use crate::api::time::sleep;
+
     use super::*;
+
+    #[test]
+    fn test_runtime_concurrency() {
+        let result = block_on(async {
+            let task_1 = spawn(async {
+                sleep(Duration::from_millis(1000)).await;
+                println!("Task 1 completed.");
+            });
+
+            println!("Some work for task 2.");
+
+            let task_3 = spawn(async {
+                println!("This is task 3.");
+                "result from task 3".to_string()
+            });
+
+            task_1.await;
+
+            task_3.await
+        });
+
+        println!("Final result: {:?}", result);
+
+        assert_eq!(result, "result from task 3".to_string());
+    }
 }

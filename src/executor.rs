@@ -6,6 +6,7 @@ use std::{
         atomic::{self, AtomicU32},
     },
     thread::JoinHandle,
+    time::Duration,
 };
 
 use crossbeam::deque::{Steal, Stealer, Worker};
@@ -150,7 +151,12 @@ impl Executor {
             let task = match self.local_stealer.steal() {
                 Steal::Success(task) => task,
                 Steal::Retry => continue,
-                Steal::Empty => Self::try_park(),
+                Steal::Empty => {
+                    //Self::try_park()
+                    // TODO: implement work stealing from other executors.
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
             };
 
             if task.is_runnable() {
